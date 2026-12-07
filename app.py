@@ -1,7 +1,7 @@
 import os, json, uuid, time, re, base64, hmac, threading, subprocess, io, math
 from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, abort
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 import requests
 from dotenv import load_dotenv
 load_dotenv()
@@ -57,12 +57,38 @@ def create():
 @app.get('/api/missions/<i>')
 def mission(i):
     with LOCK: return jsonify(read(i))
+def tl_id(value):
+    if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',value): raise ValueError('Invalid TwelveLabs identifier')
+    return value
+def library_page(path):
+    page=max(1,int(request.args.get('page',1)))
+    data=api('GET',path,params={'page':page,'page_limit':50})
+    return data.get('data',[]),data.get('page_info',{})
+@app.get('/api/library/indexes')
+def library_indexes():
+    rows,info=library_page('/indexes')
+    return jsonify(items=[{'id':x['_id'],'name':x.get('index_name',x['_id'])} for x in rows if any('marengo' in m.get('model_name','') and 'visual' in m.get('model_options',[]) for m in x.get('models',[]))],page_info=info)
+@app.get('/api/library/indexes/<idx>/videos')
+def library_videos(idx):
+    rows,info=library_page('/indexes/'+tl_id(idx)+'/indexed-assets')
+    return jsonify(items=[{'id':x['_id'],'name':x.get('system_metadata',{}).get('filename',x['_id']),'duration':x.get('system_metadata',{}).get('duration')} for x in rows if x.get('status')=='ready'],page_info=info)
+def reuse_metadata(idx,vid):
+    idx,vid=tl_id(idx),tl_id(vid)
+    x=api('GET','/indexes/'+idx+'/indexed-assets/'+vid)
+    if x.get('_id')!=vid or x.get('status')!='ready': raise ValueError('Selected indexed video is not ready')
+    meta=x.get('system_metadata') or {}
+    if not meta.get('duration'): raise ValueError('Indexed video duration unavailable; cannot verify local source')
+    return {'index':idx,'indexed':vid,'asset':x.get('asset_id'),'reuse_indexed':True,'indexed_filename':meta.get('filename'),'indexed_duration':float(meta['duration'])}
 @app.post('/api/missions/<i>/flights')
 def register(i):
     if not live(): raise ValueError('Configure TwelveLabs API key and access code first.')
     b=request.get_json(); name=str(b.get('name','')); size=int(b.get('size',0)); ext=Path(name).suffix.lower()
-    if ext not in ('.mp4','.mov') or not 0<size<=10*1024**3: raise ValueError('MP4/MOV only, maximum 10 GiB per file. Split larger files first.')
+    photo=ext in ('.jpg','.jpeg','.png')
+    if ext not in ('.mp4','.mov','.jpg','.jpeg','.png') or not 0<size<=(40*1024**2 if photo else 10*1024**3): raise ValueError('JPEG/PNG max 40 MiB; MP4/MOV max 10 GiB.')
+    if photo and b.get('reuse'): raise ValueError('Indexed video reuse is not available for photos')
+    reuse=reuse_metadata(b.get('index'),b.get('indexed')) if b.get('reuse') is True else {}
     f=ident(); path=folder(i)/f; path.mkdir(); row={'id':f,'name':name[:255],'drone':str(b.get('drone','Aircraft'))[:80],'size':size,'received':0,'status':'Uploading','findings':[],'track':[],'ext':ext,'error':''}
+    row.update(reuse,kind='photo' if photo else 'video')
     modify(i,lambda m:m['flights'].append(row)); return jsonify(row)
 @app.put('/api/missions/<i>/flights/<f>/chunk')
 def chunk(i,f):
@@ -91,10 +117,22 @@ def finish(i,f):
     def fn(m):
         r=flight(m,f); p=folder(i)/f/('source'+r['ext'])
         if r['status']!='Uploading' or not p.exists() or p.stat().st_size!=r['size']: raise ValueError('Upload incomplete')
+        if r.get('reuse_indexed'):
+            try:
+                probe=subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',str(p)],timeout=30)
+                duration=float(probe)
+            except Exception: raise ValueError('Unable to verify local video duration')
+            if not math.isfinite(duration) or abs(duration-r['indexed_duration'])>max(0.5, duration*0.001): raise ValueError('Local video duration differs from selected indexed footage. Do not use a different recording.')
+        if r.get('kind')=='photo':
+            with Image.open(p) as im:
+                if im.format not in ('JPEG','PNG') or im.width*im.height>50_000_000: raise ValueError('Expected JPEG/PNG up to 50 megapixels')
+                g,capture=photo_metadata(im)
+            with Image.open(p) as check: check.verify()
+            r.update(photo_gps=g,capture_time=capture)
         r.update(status='Queued',track=track)
     modify(i,fn); start_worker(); wake.set(); return jsonify(ok=True,points=len(track))
 def api(method,path,**kw):
-    r=requests.request(method,BASE+path,headers={'x-api-key':os.environ['TWELVELABS_API_KEY']},timeout=(15,300),**kw)
+    r=requests.request(method,BASE+path,headers={'x-api-key':os.environ['TWELVELABS_API_KEY'].strip()},timeout=(15,300),**kw)
     if not r.ok: raise ValueError(f'TwelveLabs HTTP {r.status_code}: {r.text[:300]}')
     return r.json()
 def poll(path,ready='ready',limit=1800):
@@ -130,20 +168,58 @@ def tiles(im,n,area=None):
             box=(max(x,int(x+(k-.12)*w)),max(y,int(y+(j-.12)*h)),min(X,math.ceil(x+(k+1.12)*w)),min(Y,math.ceil(y+(j+1.12)*h)))
             crop=im.crop(box); crop.thumbnail((1400,1400)); out.append((box,crop))
     return out
-def analyze_regions(regions,target):
+def analyze_regions(regions,target,photo=False):
     payload=[{'name':f'R{k}','base64_string':base64.b64encode(jpeg(c)).decode()} for k,(_,c) in enumerate(regions)]
     prompt='Independently inspect each aerial image for visible evidence of '+json.dumps(target)+'. Return exact region id and verdict candidate, uncertain, or no_visible_match, with brief observed evidence. Do not invent objects or coordinates. Images: '+', '.join(x['name']+' = <@'+x['name']+'>' for x in payload)
-    task=api('POST','/analyze/tasks',json={'model_name':'pegasus1.6','image':payload,'prompt':prompt,'temperature':0.1,'max_tokens':4096,'response_format':{'type':'json_schema','json_schema':SCHEMA}})['task_id']; raw=poll('/analyze/tasks/'+task,limit=600)['result']['data']; rows=(json.loads(raw) if isinstance(raw,str) else raw)['regions']; expected={x['name'] for x in payload}
+    schema=SCHEMA
+    if photo:
+        schema=json.loads(json.dumps(SCHEMA)); item=schema['properties']['regions']['items']; item['properties']['tags']={'type':'array','items':{'type':'string','enum':list(QUERIES)+['Reported subject']}}; item['required'].append('tags')
+        prompt+=' For each region include tags from these exact category names when supported by visible evidence: '+json.dumps(list(QUERIES)+(['Reported subject'] if 'Reported subject:' in target else []))+'. Use an empty tags array if no category fits.'
+    task=api('POST','/analyze/tasks',json={'model_name':'pegasus1.6','image':payload,'prompt':prompt,'temperature':0.1,'max_tokens':4096,'response_format':{'type':'json_schema','json_schema':schema}})['task_id']; raw=poll('/analyze/tasks/'+task,limit=600)['result']['data']; rows=(json.loads(raw) if isinstance(raw,str) else raw)['regions']; expected={x['name'] for x in payload}
     if len(rows)!=len(expected) or {x['id'] for x in rows}!=expected or any(x['verdict'] not in ('candidate','uncertain','no_visible_match') for x in rows): raise ValueError('Incomplete or invalid Pegasus region results')
     return [(regions[int(x['id'][1:])][0],x) for x in rows if x['verdict']!='no_visible_match']
 def localize(p,t,target,n,out):
-    im=frame(p,t); hits=analyze_regions(tiles(im,n),target); refined=[]
+    return localize_image(frame(p,t),t,target,n,out)
+def localize_image(im,t,target,n,out,photo=False):
+    hits=analyze_regions(tiles(im,n),target,photo); refined=[]
     for box,row in hits[:2]:
-        sub=analyze_regions(tiles(im,2,box),target); refined.extend(sub or [(box,row)])
+        sub=analyze_regions(tiles(im,2,box),target,photo); refined.extend(sub or [(box,row)])
     hits=refined+hits[2:]; results=[]
     for box,row in hits[:8]:
-        x,y,X,Y=box; k=ident(); a=im.copy(); a.thumbnail((1600,1600)); sx=a.width/im.width; sy=a.height/im.height; cx=(x+X)/2*sx; cy=(y+Y)/2*sy; rad=math.hypot((X-x)*sx,(Y-y)*sy)/2; ImageDraw.Draw(a).ellipse((cx-rad,cy-rad,cx+rad,cy+rad),outline='#ff3434',width=5); a.save(out/(k+'.jpg'),quality=90); c=im.crop(box); c.thumbnail((1200,1200)); c.save(out/(k+'-crop.jpg'),quality=90); results.append({'image':k+'.jpg','crop':k+'-crop.jpg','description':row['description'],'verdict':row['verdict'],'time':t})
+        x,y,X,Y=box; k=ident(); a=im.copy(); a.thumbnail((1600,1600)); sx=a.width/im.width; sy=a.height/im.height; cx=(x+X)/2*sx; cy=(y+Y)/2*sy; rad=math.hypot((X-x)*sx,(Y-y)*sy)/2; ImageDraw.Draw(a).ellipse((cx-rad,cy-rad,cx+rad,cy+rad),outline='#ff3434',width=5); a.save(out/(k+'.jpg'),quality=90); c=im.crop(box); c.thumbnail((1200,1200)); c.save(out/(k+'-crop.jpg'),quality=90); results.append({'image':k+'.jpg','crop':k+'-crop.jpg','description':row['description'],'verdict':row['verdict'],'time':t,'tags':[v for v in row.get('tags',[]) if v in QUERIES or v=='Reported subject']})
     return results
+
+def photo_metadata(im):
+    ex=im.getexif(); capture=None; g=None
+    try:
+        details=ex.get_ifd(34665); capture=str(details.get(36867) or ex.get(306) or '')[:80] or None
+    except Exception: pass
+    try:
+        d=ex.get_ifd(34853)
+        def coord(v,ref,positive,negative):
+            ref=ref.decode() if isinstance(ref,bytes) else str(ref)
+            if ref not in (positive,negative) or len(v)!=3: raise ValueError('Invalid GPS')
+            a,b,c=map(float,v)
+            if not all(math.isfinite(x) for x in (a,b,c)) or a<0 or not 0<=b<60 or not 0<=c<60: raise ValueError('Invalid GPS')
+            return (a+b/60+c/3600)*(-1 if ref==negative else 1)
+        lat=coord(d[2],d[1],'N','S'); lon=coord(d[4],d[3],'E','W')
+        if -90<=lat<=90 and -180<=lon<=180 and (lat!=0 or lon!=0): g={'lat':lat,'lon':lon,'source':'Aircraft photo EXIF GPS'}
+    except Exception: pass
+    return g,capture
+
+def process_photo(i,f,m,r,p,update):
+    update('Localizing photo')
+    target='; '.join(k+': '+v for k,v in QUERIES.items())
+    if m['subject']: target+='; Reported subject: '+m['subject']
+    with Image.open(p) as src:
+        im=ImageOps.exif_transpose(src).convert('RGB')
+    n=2 if m['profile']=='rapid' else 4
+    stills=localize_image(im,0,target,n,p.parent,True)
+    findings=[]
+    if stills:
+        tags=sorted({tag for a in stills for tag in a.get('tags',[]) if tag!='Reported subject' or m['subject']}) or ['Potential visual clue']
+        findings=[{'id':ident(),'start':0,'end':0,'tags':tags,'rank':999,'review':'Unreviewed','notes':'','localization':'Localized','stills':stills,'flight':f,'gps':r.get('photo_gps')}]
+    update('Complete',findings=findings,error='',photo_result='Candidate regions reported' if stills else 'No visible region reported — not clearance')
 
 def merge(hits):
     out=[]
@@ -157,22 +233,30 @@ def process(i,f):
     def update(status,**kw):modify(i,lambda m:flight(m,f).update(status=status,**kw))
     m=read(i); r=flight(m,f); p=folder(i)/f/('source'+r['ext']); out=p.parent
     try:
-        if not r.get('asset'):
-            update('Uploading to TwelveLabs'); asset=upload_asset(p,update); update('Asset processing',asset=asset)
-        else: asset=r['asset']
-        poll('/assets/'+asset)
-        index=r.get('index')
-        if not index:index=api('POST','/indexes',json={'index_name':'birdseye-'+f[:16],'models':[{'model_name':'marengo3.0','model_options':['visual']}]})['_id'];update('Indexing',index=index)
-        indexed=r.get('indexed')
-        if not indexed:indexed=api('POST','/indexes/'+index+'/indexed-assets',json={'asset_id':asset})['_id'];update('Indexing',indexed=indexed)
-        poll('/indexes/'+index+'/indexed-assets/'+indexed)
+        if r.get('kind')=='photo':
+            process_photo(i,f,m,r,p,update); return
+        if r.get('reuse_indexed'):
+            update('Reusing indexed footage'); index=r['index']; indexed=r['indexed']
+            reuse_metadata(index,indexed)
+        else:
+            if not r.get('asset'):
+                update('Uploading to TwelveLabs'); asset=upload_asset(p,update); update('Asset processing',asset=asset)
+            else: asset=r['asset']
+            poll('/assets/'+asset)
+            index=r.get('index')
+            if not index:index=api('POST','/indexes',json={'index_name':'birdseye-'+f[:16],'models':[{'model_name':'marengo3.0','model_options':['visual']}]})['_id'];update('Indexing',index=index)
+            indexed=r.get('indexed')
+            if not indexed:indexed=api('POST','/indexes/'+index+'/indexed-assets',json={'asset_id':asset})['_id'];update('Indexing',indexed=indexed)
+            poll('/indexes/'+index+'/indexed-assets/'+indexed)
         if not r.get('searched'):
             update('Visual search'); queries=dict(QUERIES)
             if m['subject']:queries['Reported subject']=m['subject']
             hits=[]
             for tag,q in queries.items():
-                data=api('POST','/search',files={k:(None,str(v)) for k,v in {'index_id':index,'query_text':q,'search_options':'visual','group_by':'clip','page_limit':10}.items()})
-                for h in data.get('data',[]):hits.append({'id':ident(),'start':float(h['start']),'end':float(h['end']),'tags':[tag],'rank':h.get('rank') or 999,'review':'Unreviewed','notes':'','localization':'Pending','stills':[],'flight':f})
+                data=api('POST','/search',files={k:(None,str(v)) for k,v in {'index_id':index,'query_text':q,'search_options':'visual','group_by':'clip','page_limit':10,'filter':json.dumps({'id':[indexed]})}.items()})
+                for h in data.get('data',[]):
+                    if h.get('video_id')!=indexed: raise ValueError('Search returned a result outside the selected indexed video; stopped to prevent incorrect annotation')
+                    hits.append({'id':ident(),'start':float(h['start']),'end':float(h['end']),'tags':[tag],'rank':h.get('rank') or 999,'review':'Unreviewed','notes':'','localization':'Pending','stills':[],'flight':f})
             findings=merge(hits); update('Localizing',findings=findings,searched=True)
         findings=flight(read(i),f)['findings']; n=2 if m['profile']=='rapid' else 4
         for x in findings:
@@ -219,7 +303,7 @@ def retry(i,f):
 def media(i,f,name):
     if not os.getenv('BIRDSEYE_ACCESS_CODE'):abort(403)
     r=flight(read(i),f)
-    if name!='source'+r['ext'] and not re.fullmatch('[a-f0-9]{32}(-crop)?\.jpg',name):abort(404)
+    if name!='source'+r['ext'] and not re.fullmatch(r'[a-f0-9]{32}(-crop)?\.jpg',name):abort(404)
     return send_from_directory(folder(i)/f,name,conditional=True)
 @app.post('/api/missions/<i>/findings/<k>/review')
 def review(i,k):
@@ -233,7 +317,7 @@ def review(i,k):
 def feature(m,x):
     g=x.get('gps'); f=flight(m,x['flight'])
     if not g or x['review'] not in ('Possible clue','Priority clue'):raise ValueError('Reviewed clue with matched aircraft GPS required')
-    return {'type':'Feature','id':None,'geometry':{'type':'Point','coordinates':[g['lon'],g['lat']]},'properties':{'title':'Birdseye '+x['id'][:8]+' — '+x['review'],'description':f"{m['name']} | {f['drone']} | {x['start']:.1f}–{x['end']:.1f}s | aircraft GPS, NOT subject coordinates | {', '.join(x['tags'])} | {x['notes']}",'marker-size':'1','marker-symbol':'point','marker-color':'FF0000' if x['review']=='Priority clue' else 'FFA500','folderId':None}}
+    return {'type':'Feature','id':None,'geometry':{'type':'Point','coordinates':[g['lon'],g['lat']]},'properties':{'title':'Birdseye '+x['id'][:8]+' — '+x['review'],'description':f"{m['name']} | {f['drone']} | {f['name']} | "+(str(f.get('capture_time') or 'Photo capture time unavailable') if f.get('kind')=='photo' else f"{x['start']:.1f}–{x['end']:.1f}s")+f" | aircraft GPS, NOT subject coordinates | {', '.join(x['tags'])} | {x['notes']}",'marker-size':'1','marker-symbol':'point','marker-color':'FF0000' if x['review']=='Priority clue' else 'FFA500','folderId':None}}
 @app.get('/api/missions/<i>/geojson')
 def export(i):
     m=read(i);features=[]
